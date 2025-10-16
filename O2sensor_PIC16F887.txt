@@ -1,0 +1,267 @@
+#include <pic.h>
+__CONFIG(0x2CE4);
+#define _XTAL_FREQ 4000000
+
+#define RS RE0
+#define EN RE1
+#define LCD_PORT PORTD
+
+#define BUTTON RA4
+#define OXY_LOW RA2
+#define OXY_HIGH RA3
+#define FAULT_LED1 RA1
+#define FAULT_LED2 RA5
+
+volatile unsigned char uart_rx_buffer[12];
+volatile unsigned char uart_rx_index = 0;
+volatile bit uart_data_ready = 0;
+bit wait_for_response = 0;
+volatile unsigned char uart_tx_buffer[4];
+volatile unsigned char uart_tx_index = 0;
+volatile unsigned char uart_tx_length = 0;
+unsigned char button_prev = 1;
+
+int flag_1 = 1, flag_2 = 0, flag_3 = 0, flag_4 = 0, T_flag = 0, t2count = 0;
+unsigned int adc_result = 0;
+float voltage = 0;
+unsigned int power_on_counter = 0;
+bit low_voltage_check_enabled = 0;
+
+bit scroll_flag = 0;
+unsigned char scroll_index1 = 0;
+const char* line1 = "PRASINOS TECH  ";
+
+bit blink_active = 0;
+bit is_low_fault = 0;
+bit is_high_fault = 0;
+bit voltage_fault_now = 0;
+bit blink_state = 0;
+unsigned int blink_timer = 0;
+unsigned char blink_count = 0;
+bit blink_pause = 0;
+
+bit display_hold_active = 0;
+unsigned int display_hold_timer = 0;
+bit lcd_update_request = 0;
+
+void lcd_cmd(unsigned char cmd) {
+    RS = 0;
+    LCD_PORT = cmd; EN = 1; __delay_ms(1); EN = 0; __delay_ms(1);
+}
+
+void lcd_data(unsigned char data) {
+    RS = 1;
+    LCD_PORT = data; EN = 1; __delay_ms(1); EN = 0; __delay_ms(1);
+}
+
+void lcd_str(const char *str) {
+    while (*str) lcd_data(*str++);
+}
+
+void lcd_init() {
+    lcd_cmd(0x38); lcd_cmd(0x0C); lcd_cmd(0x06); lcd_cmd(0x01);
+    __delay_ms(2);
+}
+
+void lcd_print_percent(unsigned int value) {
+    lcd_data((value / 100) + '0');
+    lcd_data(((value / 10) % 10) + '0');
+    lcd_data('.');
+    lcd_data((value % 10) + '0');
+    lcd_data('%');
+}
+
+void scroll_line(const char* msg, unsigned char addr, unsigned char* idx) {
+    char win[9]; unsigned char len = 0;
+    while (msg[len] != '\0') len++;
+
+    for (int i = 0; i < 8; i++) {
+        unsigned char pos = (*idx + i) % len;
+        win[i] = msg[pos];
+    }
+    win[8] = '\0';
+
+    lcd_cmd(addr);
+    lcd_str(win);
+
+    (*idx)++;
+    if (*idx >= len) *idx = 0;
+}
+
+
+void uart_send_command() {
+    uart_tx_buffer[0] = 0x11;
+    uart_tx_buffer[1] = 0x01;
+    uart_tx_buffer[2] = 0x01;
+    uart_tx_buffer[3] = 0xED;
+    uart_tx_index = 0;
+    uart_tx_length = 4;
+    TXIE = 1;
+    wait_for_response = 1;
+}
+
+
+    if (ADIF) {
+        adc_result = ((unsigned int)ADRESH << 8) | ADRESL;
+        ADIF = 0;
+    }
+
+    if (RCIF) {
+        if (wait_for_response) {
+            uart_rx_buffer[uart_rx_index++] = RCREG;
+            if (uart_rx_index >= 12) {
+                uart_rx_index = 0;
+                uart_data_ready = 1;
+                wait_for_response = 0;
+            }
+        } else {
+            unsigned char dummy = RCREG;
+        }
+    }
+
+    if (TXIE && TXIF) {
+        if (uart_tx_index < uart_tx_length) {
+            TXREG = uart_tx_buffer[uart_tx_index++];
+        } else {
+            TXIE = 0;
+        }
+    }
+}
+
+void GPIO_Init() {
+    PORTA = 0; TRISA = 0x11;
+    TRISA2 = 0; TRISA3 = 0;
+    TRISA1 = 0; TRISA5 = 0;
+
+    PORTC = 0; TRISC = 0;
+    PORTB = 0; TRISB = 0;
+    PORTD = 0; TRISD = 0;
+    PORTE = 0; TRISE = 0;
+    ANSEL = 0x01; ANSELH = 0x00;
+
+    OXY_LOW = OXY_HIGH = 0;
+    FAULT_LED1 = FAULT_LED2 = 0;
+}
+
+void ADCINT_en() {
+    ADCON0 = 0x81; ADCON1 = 0x80;
+    ADIF = 0; ADIE = 1;
+    PEIE = 1; GIE = 1;
+    GO = 1;
+}
+
+void Timer2_Init() {
+    T2CON = 0x7C; PR2 = 249;
+    TMR2IF = 0; TMR2IE = 1;
+}
+
+void Timer1_Init() {
+    T1CON = 0x31; TMR1 = 3036;
+    TMR1IE = 1; GIE = 1; PEIE = 1;
+}
+
+void UART_Init() {
+    BRGH = 1; SPBRG = 25;
+    SYNC = 0; SPEN = 1; TXEN = 1; CREN = 1;
+    RCIE = 1; TXIE = 0;
+}
+
+void Toggle() {
+    if (flag_1 == 1) {
+        RC3 = 1;
+		if (T_flag < 2) { FAULT_LED2 = 1;  }
+    	if (T_flag == 2) { FAULT_LED2 = 0; }
+
+        if (T_flag < 6) { RC0 = RC1 = RC2 = 1; }
+        else if (T_flag < 8) { RC0 = 1; RC1 = RC2 = 0; }
+        else if (T_flag < 10) { RC2 = 1; RC0 = RC1 = 0; }
+        else if (T_flag < 12) { RC0 = 1; RC1 = RC2 = 0; }
+        else if (T_flag < 14) { RC2 = 1; RC1 = RC0 = 0; }
+        else if (T_flag < 16) { RC0 = 1; RC2 = RC1 = 0; }
+        else if (T_flag < 18) { RC2 = 1; RC0 = RC1 = 0; }
+        else if (T_flag < 20) { RC1 = RC2 = 1; RC0 = 0; }
+        if (T_flag == 20) { T_flag = 0; flag_1 = 0; flag_2 = 1; }
+    } 
+	else if (flag_2 == 1) { RC3 = 1;
+		if (T_flag < 15) { RC1 = RC2 = 0; RC0 = 1; }
+		else if (T_flag < 16) { RC1 = RC0 = 1; RC2 = 0; }
+		else if (T_flag < 17) { RC1 = RC2 = RC0 = 1; }
+		if (T_flag == 17) { T_flag = 0; flag_1 = 0; flag_2 = 0; flag_3 = 1; }
+	}	
+	else if (flag_3 == 1) { RC3 = 1;
+		if (T_flag < 15) { RC2 = 1; RC1 = RC0 = 0; }
+		else if (T_flag < 16) { RC1 = RC2 = 1; RC0 = 0; }
+		else if (T_flag < 17) { RC1 = RC2 = RC0 = 1; }
+		if (T_flag == 17) { T_flag = 0; flag_1 = 0; flag_2 = 0; flag_3 = 0; flag_4 = 1; }
+	}
+	else if (flag_4 == 1) { RC3 = 1;
+        if (T_flag < 15) { RC1 = RC2 = 0; RC0 = 1; }
+        else if (T_flag < 16) { RC2 = 0; RC0 = RC1 = 1; }
+        else if (T_flag < 17) { RC1 = RC0 = RC2 = 1; }
+        if (T_flag == 17) { T_flag = 0; flag_1 = 0; flag_2 = 0; flag_3 = 0; flag_4 = 0; }
+    }
+	else { RC3 = 1;
+        if (T_flag < 15) { RC1 = RC0 = 0; RC2 = 1; }
+        else if (T_flag < 16) { RC0 = 0; RC2 = RC1 = 1; }
+        else if (T_flag < 17) { RC0 = RC1 = RC2 = 1; }
+        if (T_flag == 17) { T_flag = 0; flag_1 = 0; flag_2 = 0; flag_3 = 0; flag_4 = 1; }
+    }
+}
+
+v
+void main() {
+    GPIO_Init();
+    Timer1_Init();
+    Timer2_Init();
+    ADCINT_en();
+    UART_Init();
+    lcd_init();
+    while (1) {
+        if (GO == 0) GO = 1;
+        ADC_Conversion();//sub file and interrupt also sub file
+
+        if (BUTTON == 0 && button_prev == 1) {//.................................................c3
+            lcd_update_request = 1;
+            button_prev = 0;
+        }
+        if (BUTTON == 1) button_prev = 1;
+
+        if (uart_data_ready) {
+            uart_data_ready = 0;
+            unsigned int raw = ((unsigned int)uart_rx_buffer[3] << 8) | uart_rx_buffer[4];
+            unsigned int value = raw;
+
+			if (raw < 205)
+                value = 205;
+            else if (raw > 956)
+                value = 956;
+            else
+                value = raw;
+
+            // Update LEDs always
+            if (value >= 205 && value <= 790) {
+                OXY_LOW = 1; OXY_HIGH = 0;
+            } else if (value >= 800 && value <= 956) {
+                OXY_LOW = 0; OXY_HIGH = 1;
+            } else {
+                OXY_LOW = 0; OXY_HIGH = 0;
+            }
+
+            // Update LCD only on button press
+            // First time button press
+			if (lcd_update_request) {
+			    lcd_cmd(0x01);
+			    lcd_cmd(0x80); lcd_str("OXYGEN");
+			    display_hold_active = 1;
+			    display_hold_timer = 0;
+			    lcd_update_request = 0;
+			}
+			
+			// Continuously update oxygen % during display hold
+			if (display_hold_active) {
+			    lcd_cmd(0xC0); lcd_print_percent(value);
+			}
+
+        }
+    }
+}
